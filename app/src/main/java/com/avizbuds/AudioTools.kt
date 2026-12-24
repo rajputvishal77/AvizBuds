@@ -41,8 +41,12 @@ data class DeviceSnapshot(
     val supportsCaseRow: Boolean
 ) {
     fun rows(): List<BatteryRow> = if (supportsCaseRow) {
-        // Case battery is intentionally never fabricated: standard Android Bluetooth does not expose it.
-        listOf(BatteryRow("Earbuds", battery), BatteryRow("Case", -1))
+        // Left, Right, and Case battery are never fabricated: standard Android Bluetooth does not expose them.
+        listOf(
+            BatteryRow("Left", -1),
+            BatteryRow("Right", -1),
+            BatteryRow("Case", -1)
+        )
     } else {
         listOf(BatteryRow("Battery", battery))
     }

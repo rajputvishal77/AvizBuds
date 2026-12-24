@@ -27,8 +27,8 @@
         android:strokeColor="#EEF0F5"
         android:strokeWidth="4.2"
         android:strokeLineCap="round" />
-    <!-- Subtle cyan status dot -->
+    <!-- Single cobalt-blue accent status dot -->
     <path
         android:pathData="M54,67m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0"
-        android:fillColor="#22D3EE" />
+        android:fillColor="#5B9BF8" />
 </vector>

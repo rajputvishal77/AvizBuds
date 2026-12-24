@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class PopupStyle(val id: String, val label: String) {
-    BOTTOM_CARD("bottom_card", "Bottom"),
+    BOTTOM_CARD("bottom_card", "Sheet"),
     TOP_BANNER("top_banner", "Banner"),
     MINIMAL_TOAST("minimal_toast", "Minimal");
 
@@ -36,6 +36,7 @@ object Prefs {
     private const val KEY_POPUP_DURATION = "popup_duration_ms"
     private const val KEY_AUTO_POPUP = "auto_popup"
     private const val KEY_SHOW_ALL = "show_all_devices"
+    private const val KEY_DYNAMIC_COLOR = "dynamic_color"
     private const val KEY_HISTORY = "device_history_json"
     private const val KEY_EVENTS = "activity_events_json"
     private const val MAX_EVENTS = 8
@@ -60,6 +61,11 @@ object Prefs {
     fun showAllDevices(c: Context): Boolean = sp(c).getBoolean(KEY_SHOW_ALL, false)
     fun setShowAllDevices(c: Context, enabled: Boolean) {
         sp(c).edit().putBoolean(KEY_SHOW_ALL, enabled).apply()
+    }
+
+    fun dynamicColor(c: Context): Boolean = sp(c).getBoolean(KEY_DYNAMIC_COLOR, false)
+    fun setDynamicColor(c: Context, enabled: Boolean) {
+        sp(c).edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
     }
 
     fun recordDevice(c: Context, address: String, name: String, battery: Int, connectionType: String) {

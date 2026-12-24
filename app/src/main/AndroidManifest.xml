@@ -3,9 +3,11 @@
   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
   <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
   <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
   <queries>
-    <!-- Companion Earphones_1.0 (Neckband EQ) package for optional 1-tap launch -->
     <package android:name="com.aistudio.neckbandeq.vxkqzm"/>
   </queries>
 
@@ -26,5 +28,16 @@
         <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED"/>
       </intent-filter>
     </receiver>
+    <receiver android:name=".AudioSessionReceiver" android:exported="true">
+      <intent-filter>
+        <action android:name="android.media.action.OPEN_AUDIO_EFFECT_CONTROL_SESSION"/>
+        <action android:name="android.media.action.CLOSE_AUDIO_EFFECT_CONTROL_SESSION"/>
+      </intent-filter>
+    </receiver>
+    <service
+        android:name=".EqService"
+        android:enabled="true"
+        android:exported="false"
+        android:foregroundServiceType="mediaPlayback"/>
   </application>
 </manifest>

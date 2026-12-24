@@ -13,8 +13,12 @@ jobs:
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.9' }
+        with: { gradle-version: '9.9.2' }
+      - name: Install Android SDK 37.2 and build-tools
+        run: |
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;37.0.0" "build-tools;36.0.0"
       - run: gradle :app:assembleDebug
-      - run: gh release create "v1.2.${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Aviz Buds 1.2.${{ github.run_number }}" --generate-notes
+      - run: gh release create "v2.1.${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Aviz Buds 2.1-m3e.${{ github.run_number }}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
