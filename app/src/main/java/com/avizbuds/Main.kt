@@ -5,509 +5,306 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RectF
-import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
-import android.content.res.ColorStateList
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.TypedValue
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.LinearInterpolator
-import android.view.animation.PathInterpolator
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.lang.ref.WeakReference
+import kotlin.math.abs
 
-// Palette derived from the Ink dark neutral ramp (unslop direction: quiet, hardware-first).
-private object Palette {
-    val BG = Color.parseColor("#0B0D14")
-    val CARD = Color.parseColor("#11141C")
-    val RAISED = Color.parseColor("#1A1E28")
-    val HAIRLINE = Color.argb(20, 238, 240, 245) // primary text at ~8%
-    val TEXT_PRIMARY = Color.parseColor("#EEF0F5")
-    val TEXT_SECONDARY = Color.parseColor("#A3A9B8")
-    val TEXT_MUTED = Color.parseColor("#7A8296")
-    val ACCENT = Color.parseColor("#4FA3E3")
-    val POSITIVE = Color.parseColor("#4CC38A")
-    val WARNING = Color.parseColor("#D9A043")
-    val NEGATIVE = Color.parseColor("#E5484D")
-    val TRACK = Color.parseColor("#232836")
-    val RIPPLE_DARK = Color.argb(36, 11, 13, 20)
-    val RIPPLE_LIGHT = Color.argb(26, 238, 240, 245)
-}
+/**
+ * Shared overlay controller for ConnectReceiver and the in-app "Preview live overlay" button.
+ * Supports 3 popup designs (Bottom Card, Top Banner, Minimal Toast), swipe-to-dismiss,
+ * tap-to-dismiss, reduced motion, single-instance replacement, and PendingResult cleanup.
+ */
+object PopupOverlayManager {
+    private val main = Handler(Looper.getMainLooper())
+    private var activeView: WeakReference<View>? = null
+    private var activeWm: WeakReference<WindowManager>? = null
+    private var activeDismiss: Runnable? = null
+    private var activeFinish: (() -> Unit)? = null
 
-private object Motion {
-    // Single easing curve across screen and popup (adapted from unslop tokens).
-    val EASE_OUT = PathInterpolator(0.22f, 1f, 0.36f, 1f)
-    const val SCREEN_ENTER_MS = 320L
-    const val STAGGER_MS = 45L
-    const val POPUP_ENTER_MS = 320L
-    const val POPUP_DWELL_MS = 4200L
-    const val POPUP_EXIT_MS = 220L
-    const val POPUP_DELAY_MS = 2600L
-
-    fun reduced(c: Context): Boolean {
-        if (!ValueAnimator.areAnimatorsEnabled()) return true
-        val scale = runCatching {
-            Settings.Global.getFloat(c.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
-        }.getOrDefault(1f)
-        return scale == 0f
-    }
-}
-
-private fun Context.dp(value: Int): Int =
-    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
-
-private fun Context.dpf(value: Float): Float =
-    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
-
-private fun mediumTypeface(): Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-private fun regularTypeface(): Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-
-private fun roundedBg(c: Context, fill: Int, radiusDp: Float, strokeColor: Int = Color.TRANSPARENT, strokeDp: Float = 1f) =
-    GradientDrawable().apply {
-        setColor(fill)
-        cornerRadius = c.dpf(radiusDp)
-        if (strokeColor != Color.TRANSPARENT) {
-            setStroke(c.dpf(strokeDp).toInt().coerceAtLeast(1), strokeColor)
+    private fun removeNow(wm: WindowManager?, view: View?) {
+        if (wm != null && view != null) {
+            runCatching { wm.removeViewImmediate(view) }
+        }
+        if (activeView?.get() === view) {
+            activeView = null
+            activeWm = null
+            activeDismiss?.let { main.removeCallbacks(it) }
+            activeDismiss = null
+            activeFinish?.invoke()
+            activeFinish = null
         }
     }
 
-private fun batteryColor(level: Int): Int = when {
-    level !in 0..100 -> Palette.TEXT_MUTED
-    level <= 15 -> Palette.NEGATIVE
-    level <= 29 -> Palette.WARNING
-    else -> Palette.POSITIVE
-}
+    fun show(
+        context: Context,
+        device: DeviceSnapshot,
+        style: PopupStyle = Prefs.popupStyle(context),
+        durationMs: Long = Prefs.popupDurationMs(context),
+        onDone: (() -> Unit)? = null
+    ): Boolean {
+        val appContext = context.applicationContext
+        if (!Settings.canDrawOverlays(appContext)) {
+            onDone?.invoke()
+            return false
+        }
+        val wm = appContext.getSystemService(WindowManager::class.java)
+        if (wm == null) {
+            onDone?.invoke()
+            return false
+        }
 
-fun allowed(c: Context) = Build.VERSION.SDK_INT < 31 ||
-    c.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        // Replace any existing popup cleanly so rapid reconnects never stack overlays.
+        removeNow(activeWm?.get(), activeView?.get())
 
-@SuppressLint("MissingPermission")
-fun isNeckband(d: BluetoothDevice) = d.name?.contains("bullets wireless z2", ignoreCase = true) == true
-
-@SuppressLint("MissingPermission")
-fun isMine(d: BluetoothDevice) = isNeckband(d) || d.name?.contains("aviz", ignoreCase = true) == true
-
-fun title(d: BluetoothDevice) = if (isNeckband(d)) "OnePlus Z2" else "Aviz 180"
-
-fun subtitle(d: BluetoothDevice) = if (isNeckband(d)) "Neckband" else "Earbuds"
-
-data class BatteryRow(val label: String, val level: Int)
-
-fun batteryRows(d: BluetoothDevice): List<BatteryRow> =
-    if (isNeckband(d)) {
-        listOf(BatteryRow("Battery", battery(d)))
-    } else {
-        // Case battery is intentionally never fabricated: standard Android Bluetooth does not expose it.
-        listOf(
-            BatteryRow("Earbuds", battery(d)),
-            BatteryRow("Case", -1)
+        val built = PopupCardFactory.build(
+            appContext,
+            device,
+            style,
+            showProgressTrack = true,
+            animateRing = true
         )
-    }
+        val card = built.card
+        val progressFill = built.progressFill
 
-fun status(d: BluetoothDevice): List<String> =
-    batteryRows(d).map { "${it.label}: ${percent(it.level)}" }
-
-// Hidden Android methods. Some phones may block them, so failures return a safe value.
-fun battery(d: BluetoothDevice): Int = runCatching {
-    d.javaClass.getMethod("getBatteryLevel").invoke(d) as Int
-}.getOrDefault(-1)
-
-fun connected(d: BluetoothDevice): Boolean = runCatching {
-    d.javaClass.getMethod("isConnected").invoke(d) as Boolean
-}.getOrDefault(false)
-
-fun percent(level: Int) = if (level in 0..100) "$level%" else "Not reported"
-
-private enum class GlyphKind { NECKBAND, BUDS, BLUETOOTH }
-
-/** Minimal single-stroke hardware glyph drawn natively with zero external assets. */
-private class DeviceGlyphView(
-    c: Context,
-    private val kind: GlyphKind,
-    private val tint: Int
-) : View(c) {
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = tint
-        style = Paint.Style.STROKE
-        strokeWidth = c.dpf(1.5f)
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val path = Path()
-    private val rect = RectF()
-
-    override fun onDraw(canvas: Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val cx = w / 2f
-        val cy = h / 2f
-        val u = minOf(w, h) / 24f
-
-        when (kind) {
-            GlyphKind.NECKBAND -> {
-                path.reset()
-                path.moveTo(cx - 6f * u, cy + 5.5f * u)
-                path.cubicTo(
-                    cx - 10f * u, cy - 3f * u,
-                    cx - 5f * u, cy - 8f * u,
-                    cx, cy - 8f * u
-                )
-                path.cubicTo(
-                    cx + 5f * u, cy - 8f * u,
-                    cx + 10f * u, cy - 3f * u,
-                    cx + 6f * u, cy + 5.5f * u
-                )
-                canvas.drawPath(path, stroke)
-                canvas.drawCircle(cx - 6f * u, cy + 6.5f * u, 2f * u, stroke)
-                canvas.drawCircle(cx + 6f * u, cy + 6.5f * u, 2f * u, stroke)
-            }
-            GlyphKind.BUDS -> {
-                // Left earbud
-                rect.set(cx - 7.5f * u, cy - 6.5f * u, cx - 1.5f * u, cy - 0.5f * u)
-                canvas.drawOval(rect, stroke)
-                canvas.drawLine(cx - 3.5f * u, cy - 0.5f * u, cx - 3.5f * u, cy + 7f * u, stroke)
-                // Right earbud
-                rect.set(cx + 1.5f * u, cy - 6.5f * u, cx + 7.5f * u, cy - 0.5f * u)
-                canvas.drawOval(rect, stroke)
-                canvas.drawLine(cx + 3.5f * u, cy - 0.5f * u, cx + 3.5f * u, cy + 7f * u, stroke)
-            }
-            GlyphKind.BLUETOOTH -> {
-                path.reset()
-                path.moveTo(cx - 4.5f * u, cy - 3.5f * u)
-                path.lineTo(cx + 4.5f * u, cy + 3.5f * u)
-                path.lineTo(cx, cy + 8f * u)
-                path.lineTo(cx, cy - 8f * u)
-                path.lineTo(cx + 4.5f * u, cy - 3.5f * u)
-                path.lineTo(cx - 4.5f * u, cy + 3.5f * u)
-                canvas.drawPath(path, stroke)
-            }
+        val isTop = style == PopupStyle.TOP_BANNER
+        val maxCardWidthDp = when (style) {
+            PopupStyle.BOTTOM_CARD -> 420
+            PopupStyle.TOP_BANNER -> 380
+            PopupStyle.MINIMAL_TOAST -> 360
         }
-    }
-}
+        val sideInsetDp = 12
+        val vertPadTopDp = if (isTop) 12 else 10
+        val vertPadBotDp = if (isTop) 14 else 18
 
-private class StatusDotView(c: Context, private val dotColor: Int) : View(c) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = dotColor
-        style = Paint.Style.FILL
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        val r = minOf(width, height) / 2f
-        canvas.drawCircle(width / 2f, height / 2f, r, paint)
-    }
-}
-
-private fun batteryMeter(c: Context, level: Int, heightDp: Int = 4): View {
-    val track = android.widget.FrameLayout(c).apply {
-        background = roundedBg(c, Palette.TRACK, heightDp / 2f)
-        clipChildren = true
-        clipToOutline = true
-    }
-    if (level in 0..100) {
-        val fill = View(c).apply {
-            background = roundedBg(c, batteryColor(level), heightDp / 2f)
-            pivotX = 0f
-            scaleX = (level / 100f).coerceIn(0f, 1f)
-        }
-        track.addView(
-            fill,
-            android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT
+        // Padded container prevents clipping slide travel and elevation shadows at window bounds.
+        val wrapper = FrameLayout(appContext).apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(
+                appContext.dp(sideInsetDp),
+                appContext.dp(vertPadTopDp),
+                appContext.dp(sideInsetDp),
+                appContext.dp(vertPadBotDp)
             )
-        )
-    }
-    return track
-}
-
-private fun buildDeviceCard(
-    c: Context,
-    device: BluetoothDevice,
-    compact: Boolean = false
-): LinearLayout {
-    val isNeck = isNeckband(device)
-    val rows = batteryRows(device)
-    val padH = c.dp(if (compact) 16 else 20)
-    val padV = c.dp(if (compact) 16 else 20)
-
-    return LinearLayout(c).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(padH, padV, padH, padV)
-        background = roundedBg(c, Palette.CARD, if (compact) 16f else 16f, Palette.HAIRLINE, 1f)
-        elevation = if (compact) c.dpf(8f) else 0f
-
-        // Header row: hardware glyph + title/subtitle + quiet connected indicator
-        val header = LinearLayout(c).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-
-            val glyphSize = c.dp(if (compact) 36 else 40)
-            val glyphBox = android.widget.FrameLayout(c).apply {
-                // Nested radius: card 16dp - small inner offset -> 10dp control box
-                background = roundedBg(c, Palette.RAISED, 10f, Palette.HAIRLINE, 1f)
-                addView(
-                    DeviceGlyphView(c, if (isNeck) GlyphKind.NECKBAND else GlyphKind.BUDS, Palette.TEXT_PRIMARY),
-                    android.widget.FrameLayout.LayoutParams(c.dp(22), c.dp(22), Gravity.CENTER)
-                )
-            }
-            addView(glyphBox, LinearLayout.LayoutParams(glyphSize, glyphSize))
-
-            val titleCol = LinearLayout(c).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(c.dp(12), 0, c.dp(8), 0)
-                addView(TextView(c).apply {
-                    text = if (compact) "${title(device)} connected" else title(device)
-                    textSize = if (compact) 15f else 16f
-                    typeface = mediumTypeface()
-                    setTextColor(Palette.TEXT_PRIMARY)
-                    includeFontPadding = false
-                })
-                addView(TextView(c).apply {
-                    text = subtitle(device)
-                    textSize = 12f
-                    typeface = regularTypeface()
-                    setTextColor(Palette.TEXT_MUTED)
-                    setPadding(0, c.dp(2), 0, 0)
-                    includeFontPadding = false
-                })
-            }
-            addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-            if (!compact) {
-                val stateRow = LinearLayout(c).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(
-                        StatusDotView(c, Palette.POSITIVE),
-                        LinearLayout.LayoutParams(c.dp(6), c.dp(6)).apply {
-                            rightMargin = c.dp(6)
-                        }
-                    )
-                    addView(TextView(c).apply {
-                        text = "Connected"
-                        textSize = 12f
-                        typeface = regularTypeface()
-                        setTextColor(Palette.TEXT_SECONDARY)
-                        includeFontPadding = false
-                    })
-                }
-                addView(stateRow)
-            }
-        }
-        addView(header)
-
-        // Hairline divider between header and readings
-        addView(View(c).apply {
-            setBackgroundColor(Palette.HAIRLINE)
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, c.dpf(1f).toInt().coerceAtLeast(1)).apply {
-            topMargin = c.dp(16)
-            bottomMargin = c.dp(16)
-        })
-
-        if (!compact) {
-            // Primary hero battery reading on the main screen
-            val primary = rows.first()
-            val primaryRow = LinearLayout(c).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.BOTTOM
-                addView(TextView(c).apply {
-                    text = if (primary.level in 0..100) "${primary.level}%" else "—"
-                    textSize = 32f
-                    typeface = mediumTypeface()
-                    fontFeatureSettings = "tnum"
-                    letterSpacing = -0.02f
-                    setTextColor(if (primary.level in 0..100) Palette.TEXT_PRIMARY else Palette.TEXT_MUTED)
-                    includeFontPadding = false
-                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                addView(TextView(c).apply {
-                    text = if (primary.level in 0..100) primary.label else "${primary.label} not reported"
-                    textSize = 13f
-                    typeface = regularTypeface()
-                    setTextColor(Palette.TEXT_SECONDARY)
-                    setPadding(0, 0, 0, c.dp(4))
-                    includeFontPadding = false
-                })
-            }
-            addView(primaryRow)
             addView(
-                batteryMeter(c, primary.level, heightDp = 6),
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, c.dp(6)).apply {
-                    topMargin = c.dp(12)
-                }
+                card,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT
+                )
             )
+        }
 
-            // Secondary readings (e.g. Case battery — honest "Not reported" state)
-            rows.drop(1).forEach { row ->
-                val sec = LinearLayout(c).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(0, c.dp(16), 0, 0)
-                    addView(TextView(c).apply {
-                        text = row.label
-                        textSize = 13f
-                        typeface = regularTypeface()
-                        setTextColor(Palette.TEXT_SECONDARY)
-                        includeFontPadding = false
-                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    addView(TextView(c).apply {
-                        text = percent(row.level)
-                        textSize = 13f
-                        typeface = regularTypeface()
-                        fontFeatureSettings = "tnum"
-                        setTextColor(if (row.level in 0..100) Palette.TEXT_PRIMARY else Palette.TEXT_MUTED)
-                        includeFontPadding = false
-                    })
-                }
-                addView(sec)
-            }
-        } else {
-            // Compact popup rows with crisp horizontal meters and tabular values
-            rows.forEachIndexed { idx, row ->
-                val line = LinearLayout(c).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    if (idx > 0) setPadding(0, c.dp(12), 0, 0)
+        val screenWidth = appContext.resources.displayMetrics.widthPixels
+        val targetCardWidth = (screenWidth - appContext.dp(32))
+            .coerceAtLeast(appContext.dp(240))
+            .coerceAtMost(appContext.dp(maxCardWidthDp))
+        val lp = WindowManager.LayoutParams(
+            minOf(targetCardWidth + appContext.dp(sideInsetDp * 2), screenWidth),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = (if (isTop) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL
+            y = appContext.dp(if (isTop) 16 else 12)
+        }
 
-                    addView(TextView(c).apply {
-                        text = row.label
-                        textSize = 13f
-                        typeface = regularTypeface()
-                        setTextColor(Palette.TEXT_SECONDARY)
-                        includeFontPadding = false
-                    }, LinearLayout.LayoutParams(c.dp(64), LinearLayout.LayoutParams.WRAP_CONTENT))
+        val reduced = Motion.reduced(appContext)
+        val startOffset = appContext.dpf(if (isTop) -16f else 16f)
+        val exitOffset = appContext.dpf(if (isTop) -12f else 12f)
+        if (!reduced) {
+            card.alpha = 0f
+            card.translationY = startOffset
+        }
 
-                    addView(
-                        batteryMeter(c, row.level, heightDp = 4),
-                        LinearLayout.LayoutParams(0, c.dp(4), 1f).apply {
-                            leftMargin = c.dp(12)
-                            rightMargin = c.dp(12)
-                        }
-                    )
-
-                    addView(TextView(c).apply {
-                        text = percent(row.level)
-                        textSize = 13f
-                        typeface = mediumTypeface()
-                        fontFeatureSettings = "tnum"
-                        gravity = Gravity.END
-                        setTextColor(if (row.level in 0..100) Palette.TEXT_PRIMARY else Palette.TEXT_MUTED)
-                        includeFontPadding = false
-                    }, LinearLayout.LayoutParams(c.dp(88), LinearLayout.LayoutParams.WRAP_CONTENT))
-                }
-                addView(line)
+        var finished = false
+        val finishOnce = {
+            if (!finished) {
+                finished = true
+                onDone?.invoke()
             }
         }
+
+        val added = runCatching { wm.addView(wrapper, lp) }.isSuccess
+        if (!added) {
+            finishOnce()
+            return false
+        }
+
+        activeView = WeakReference(wrapper)
+        activeWm = WeakReference(wm)
+        activeFinish = finishOnce
+
+        var dismissing = false
+        var progressAnim: ObjectAnimator? = null
+        fun dismiss(targetY: Float = exitOffset) {
+            if (dismissing) return
+            dismissing = true
+            progressAnim?.cancel()
+            activeDismiss?.let { main.removeCallbacks(it) }
+            activeDismiss = null
+            if (reduced) {
+                removeNow(wm, wrapper)
+                finishOnce()
+            } else {
+                AnimatorSet().apply {
+                    playTogether(
+                        ObjectAnimator.ofFloat(card, View.ALPHA, card.alpha, 0f),
+                        ObjectAnimator.ofFloat(card, View.TRANSLATION_Y, card.translationY, targetY)
+                    )
+                    duration = Motion.POPUP_EXIT_MS
+                    interpolator = Motion.EASE_OUT
+                    addListener(object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            removeNow(wm, wrapper)
+                            finishOnce()
+                        }
+                    })
+                    start()
+                }
+            }
+        }
+
+        // Swipe-to-dismiss (down for bottom styles, up for top banner) or tap to dismiss.
+        val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+        val dismissThreshold = appContext.dpf(40f)
+        var downY = 0f
+        var dragging = false
+        card.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downY = ev.rawY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val delta = ev.rawY - downY
+                    if (!dragging && abs(delta) > touchSlop) dragging = true
+                    if (dragging) {
+                        val constrained = if (isTop) delta.coerceAtMost(0f) else delta.coerceAtLeast(0f)
+                        card.translationY = constrained
+                        val frac = (abs(constrained) / appContext.dpf(120f)).coerceIn(0f, 0.7f)
+                        card.alpha = 1f - frac
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val delta = ev.rawY - downY
+                    val pastThreshold = if (isTop) delta < -dismissThreshold else delta > dismissThreshold
+                    if (!dragging || pastThreshold) {
+                        dismiss(if (pastThreshold) (if (isTop) -appContext.dpf(48f) else appContext.dpf(48f)) else exitOffset)
+                    } else {
+                        AnimatorSet().apply {
+                            playTogether(
+                                ObjectAnimator.ofFloat(card, View.TRANSLATION_Y, card.translationY, 0f),
+                                ObjectAnimator.ofFloat(card, View.ALPHA, card.alpha, 1f)
+                            )
+                            duration = Motion.FEEDBACK_MS
+                            interpolator = Motion.EASE_OUT
+                            start()
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        if (!reduced) {
+            AnimatorSet().apply {
+                playTogether(
+                    ObjectAnimator.ofFloat(card, View.ALPHA, 0f, 1f),
+                    ObjectAnimator.ofFloat(card, View.TRANSLATION_Y, startOffset, 0f)
+                )
+                duration = Motion.POPUP_ENTER_MS
+                interpolator = Motion.EASE_OUT
+                start()
+            }
+            if (progressFill != null) {
+                progressAnim = ObjectAnimator.ofFloat(progressFill, View.SCALE_X, 1f, 0f).apply {
+                    duration = durationMs
+                    startDelay = Motion.POPUP_ENTER_MS
+                    interpolator = LinearInterpolator()
+                    start()
+                }
+            }
+        }
+
+        val autoDismiss = Runnable { dismiss() }
+        activeDismiss = autoDismiss
+        main.postDelayed(autoDismiss, (if (reduced) 0L else Motion.POPUP_ENTER_MS) + durationMs)
+        return true
     }
 }
 
-private fun buildEmptyCard(c: Context, heading: String, detail: String): LinearLayout =
-    LinearLayout(c).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(c.dp(20), c.dp(24), c.dp(20), c.dp(24))
-        background = roundedBg(c, Palette.CARD, 16f, Palette.HAIRLINE, 1f)
-
-        val glyphBox = android.widget.FrameLayout(c).apply {
-            background = roundedBg(c, Palette.RAISED, 10f, Palette.HAIRLINE, 1f)
-            addView(
-                DeviceGlyphView(c, GlyphKind.BLUETOOTH, Palette.TEXT_MUTED),
-                android.widget.FrameLayout.LayoutParams(c.dp(22), c.dp(22), Gravity.CENTER)
-            )
-        }
-        addView(glyphBox, LinearLayout.LayoutParams(c.dp(40), c.dp(40)))
-
-        addView(TextView(c).apply {
-            text = heading
-            textSize = 16f
-            typeface = mediumTypeface()
-            setTextColor(Palette.TEXT_PRIMARY)
-            setPadding(0, c.dp(16), 0, 0)
-            includeFontPadding = false
-        })
-        addView(TextView(c).apply {
-            text = detail
-            textSize = 14f
-            typeface = regularTypeface()
-            setTextColor(Palette.TEXT_SECONDARY)
-            setLineSpacing(c.dpf(3f), 1f)
-            setPadding(0, c.dp(6), 0, 0)
-            includeFontPadding = false
-        })
-    }
-
-private fun buildActionButton(
-    c: Context,
-    label: String,
-    primary: Boolean,
-    onClick: () -> Unit
-): TextView {
-    val bg = if (primary) Palette.TEXT_PRIMARY else Palette.RAISED
-    val fg = if (primary) Palette.BG else Palette.TEXT_PRIMARY
-    val ripple = if (primary) Palette.RIPPLE_DARK else Palette.RIPPLE_LIGHT
-    val stroke = if (primary) Color.TRANSPARENT else Palette.HAIRLINE
-
-    return TextView(c).apply {
-        text = label
-        textSize = 14f
-        typeface = mediumTypeface()
-        setTextColor(fg)
-        gravity = Gravity.CENTER
-        minHeight = c.dp(44)
-        setPadding(c.dp(16), c.dp(12), c.dp(16), c.dp(12))
-        isClickable = true
-        isFocusable = true
-        background = RippleDrawable(
-            ColorStateList.valueOf(ripple),
-            roundedBg(c, bg, 10f, stroke, 1f),
-            roundedBg(c, Color.WHITE, 10f)
-        )
-        setOnClickListener {
-            if (!Motion.reduced(c)) {
-                animate().scaleX(0.98f).scaleY(0.98f).setDuration(90L).setInterpolator(Motion.EASE_OUT)
-                    .withEndAction {
-                        animate().scaleX(1f).scaleY(1f).setDuration(140L).setInterpolator(Motion.EASE_OUT).start()
-                    }.start()
-            }
-            onClick()
-        }
-    }
+private enum class AppTab(val label: String) {
+    DEVICES("Devices"),
+    POPUP("Popup"),
+    AUDIO("Audio")
 }
 
 class MainActivity : Activity() {
     private var receiverRegistered = false
+    private var callbackRegistered = false
     private var hasAnimatedOnce = false
     private var insetTop = 0
     private var insetBottom = 0
+    private var currentTab = AppTab.DEVICES
+    private var previewKind = DeviceKind.BUDS
+    private var activePhaseMode: PhaseMode? = null
+    private var activeVolumeSeek: WeakReference<SeekBar>? = null
+    private var activeVolumePct: WeakReference<TextView>? = null
+    private lateinit var phasePlayer: PhaseTestPlayer
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var tabContainer: FrameLayout
+    private lateinit var headerCountText: TextView
+
+    private val audioCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = renderTab(animate = false)
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = renderTab(animate = false)
+    }
 
     private val updates = object : BroadcastReceiver() {
-        override fun onReceive(c: Context, i: Intent) = show(animate = false)
+        override fun onReceive(c: Context, i: Intent) {
+            if (i.action == "android.media.VOLUME_CHANGED_ACTION") {
+                syncVolumeUi()
+            } else {
+                renderTab(animate = false)
+            }
+        }
     }
 
     override fun onCreate(state: Bundle?) {
@@ -517,7 +314,17 @@ class MainActivity : Activity() {
         window.statusBarColor = Palette.BG
         @Suppress("DEPRECATION")
         window.navigationBarColor = Palette.BG
-        if (!allowed(this)) {
+
+        phasePlayer = PhaseTestPlayer { mode ->
+            activePhaseMode = mode
+            if (!isFinishing && !isDestroyed && receiverRegistered && currentTab == AppTab.AUDIO) {
+                renderTab(animate = false)
+            }
+        }
+
+        buildShell()
+
+        if (!btAllowed(this)) {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
         }
     }
@@ -528,188 +335,118 @@ class MainActivity : Activity() {
             addAction("android.bluetooth.device.action.BATTERY_LEVEL_CHANGED")
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction("android.media.VOLUME_CHANGED_ACTION")
         }
         if (!receiverRegistered) {
             if (Build.VERSION.SDK_INT >= 33) registerReceiver(updates, f, RECEIVER_EXPORTED)
             else registerReceiver(updates, f)
             receiverRegistered = true
         }
-        show(animate = !hasAnimatedOnce)
+        if (!callbackRegistered) {
+            getSystemService(AudioManager::class.java)?.registerAudioDeviceCallback(audioCallback, Handler(Looper.getMainLooper()))
+            callbackRegistered = true
+        }
+        renderTab(animate = !hasAnimatedOnce)
     }
 
     override fun onPause() {
+        phasePlayer.stop()
         if (receiverRegistered) {
             runCatching { unregisterReceiver(updates) }
             receiverRegistered = false
         }
+        if (callbackRegistered) {
+            runCatching { getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(audioCallback) }
+            callbackRegistered = false
+        }
         super.onPause()
     }
 
-    override fun onRequestPermissionsResult(r: Int, p: Array<out String>, g: IntArray) = show(animate = false)
+    override fun onRequestPermissionsResult(r: Int, p: Array<out String>, g: IntArray) =
+        renderTab(animate = false)
 
-    @SuppressLint("MissingPermission")
-    private fun show(animate: Boolean) {
-        val btAllowed = allowed(this)
-        val overlayAllowed = Settings.canDrawOverlays(this)
-        val devices = if (!btAllowed) {
-            emptyList()
-        } else {
-            getSystemService(BluetoothManager::class.java)?.adapter?.bondedDevices
-                ?.filter { isMine(it) && connected(it) }
-                ?.sortedBy { title(it) }
-                .orEmpty()
-        }
-
-        val animatedItems = mutableListOf<View>()
-
-        val content = LinearLayout(this).apply {
+    private fun buildShell() {
+        rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val topPad = maxOf(insetTop, dp(24)) + dp(24)
-            val botPad = maxOf(insetBottom, dp(24)) + dp(16)
-            setPadding(dp(20), topPad, dp(20), botPad)
+            setPadding(dp(20), maxOf(insetTop, dp(24)) + dp(16), dp(20), maxOf(insetBottom, dp(24)) + dp(16))
         }
 
-        // Top wordmark header
+        // Header row: wordmark + quiet status counter + refresh button
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(TextView(this@MainActivity).apply {
-                text = "Aviz Buds"
-                textSize = 20f
-                typeface = mediumTypeface()
-                letterSpacing = -0.01f
-                setTextColor(Palette.TEXT_PRIMARY)
-                includeFontPadding = false
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-            addView(TextView(this@MainActivity).apply {
-                text = when {
-                    !btAllowed -> "Permission needed"
-                    devices.isEmpty() -> "No device"
-                    devices.size == 1 -> "1 connected"
-                    else -> "${devices.size} connected"
-                }
-                textSize = 12f
-                typeface = regularTypeface()
-                fontFeatureSettings = "tnum"
-                setTextColor(Palette.TEXT_MUTED)
-                includeFontPadding = false
-            })
-        }
-        content.addView(header)
-        animatedItems += header
-
-        // Cards block
-        val cardsGap = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(20) }
-
-        if (devices.isEmpty()) {
-            val emptyCard = if (!btAllowed) {
-                buildEmptyCard(
-                    this,
-                    "Nearby devices access required",
-                    "Allow Nearby devices permission to read battery levels from your earphones"
-                )
-            } else {
-                buildEmptyCard(
-                    this,
-                    "No earphones connected",
-                    "Turn on Aviz 180 or OnePlus Z2 to view battery status here"
-                )
-            }
-            content.addView(emptyCard, cardsGap)
-            animatedItems += emptyCard
-        } else {
-            devices.forEachIndexed { i, device ->
-                val card = buildDeviceCard(this, device, compact = false)
-                val lp = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(if (i == 0) 20 else 12) }
-                content.addView(card, lp)
-                animatedItems += card
-            }
-        }
-
-        // Actions / permissions section
-        if (!btAllowed || !overlayAllowed) {
-            val actionGroup = LinearLayout(this).apply {
+            val titleCol = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(16), dp(16), dp(16))
-                background = roundedBg(this@MainActivity, Palette.CARD, 16f, Palette.HAIRLINE, 1f)
-
                 addView(TextView(this@MainActivity).apply {
-                    text = "Setup"
-                    textSize = 13f
+                    text = "Aviz Buds"
+                    textSize = 21f
                     typeface = mediumTypeface()
-                    setTextColor(Palette.TEXT_SECONDARY)
+                    letterSpacing = -0.01f
+                    setTextColor(Palette.TEXT_PRIMARY)
                     includeFontPadding = false
                 })
-
-                if (!btAllowed) {
-                    addView(TextView(this@MainActivity).apply {
-                        text = "Required to detect connected earbuds and read battery"
-                        textSize = 13f
-                        typeface = regularTypeface()
-                        setTextColor(Palette.TEXT_MUTED)
-                        setPadding(0, dp(4), 0, dp(12))
-                        includeFontPadding = false
-                    })
-                    addView(buildActionButton(this@MainActivity, "Allow Nearby devices", primary = true) {
-                        requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
-                    })
+                headerCountText = TextView(this@MainActivity).apply {
+                    text = "Checking Bluetooth"
+                    textSize = 12f
+                    typeface = regularTypeface()
+                    fontFeatureSettings = "tnum"
+                    setTextColor(Palette.TEXT_MUTED)
+                    setPadding(0, dp(3), 0, 0)
+                    includeFontPadding = false
                 }
+                addView(headerCountText)
+            }
+            addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-                if (!overlayAllowed) {
-                    addView(TextView(this@MainActivity).apply {
-                        text = "Display a battery card at the bottom when your earphones connect"
-                        textSize = 13f
-                        typeface = regularTypeface()
-                        setTextColor(Palette.TEXT_MUTED)
-                        setPadding(0, dp(if (!btAllowed) 16 else 4), 0, dp(12))
-                        includeFontPadding = false
-                    })
-                    addView(buildActionButton(this@MainActivity, "Allow connection popup", primary = btAllowed) {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                Uri.parse("package:$packageName")
-                            )
-                        )
-                    })
+            val refreshBtn = FrameLayout(this@MainActivity).apply {
+                background = roundedBg(this@MainActivity, Palette.CARD, 10f, Palette.HAIRLINE, 1f)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Refresh devices"
+                addView(
+                    DeviceGlyphView(this@MainActivity, GlyphKind.REFRESH, Palette.TEXT_SECONDARY),
+                    FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)
+                )
+                setOnClickListener {
+                    if (!Motion.reduced(this@MainActivity)) {
+                        getChildAt(0)?.animate()?.rotationBy(360f)?.setDuration(380L)
+                            ?.setInterpolator(Motion.EASE_OUT)?.start()
+                    }
+                    renderTab(animate = false)
                 }
             }
-            content.addView(
-                actionGroup,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(24) }
-            )
-            animatedItems += actionGroup
+            addView(refreshBtn, LinearLayout.LayoutParams(dp(38), dp(38)))
         }
+        rootLayout.addView(header)
 
-        // Quiet supported-devices footer
-        val footer = TextView(this).apply {
-            text = "Supported: Aviz 180 and OnePlus Bullets Wireless Z2"
-            textSize = 12f
-            typeface = regularTypeface()
-            setTextColor(Palette.TEXT_MUTED)
-            includeFontPadding = false
+        // Sliding segmented tab switcher (open-ui 1785809512)
+        val tabPicker = SegmentedPicker(
+            this,
+            AppTab.values().map { it.label },
+            selectedIndex = currentTab.ordinal
+        ) { idx ->
+            val next = AppTab.values()[idx]
+            if (next != AppTab.AUDIO) phasePlayer.stop()
+            currentTab = next
+            renderTab(animate = true)
         }
-        content.addView(
-            footer,
+        rootLayout.addView(
+            tabPicker,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(24)
-                leftMargin = dp(4)
-            }
+            ).apply { topMargin = dp(20) }
         )
-        animatedItems += footer
+
+        tabContainer = FrameLayout(this)
+        rootLayout.addView(
+            tabContainer,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(20) }
+        )
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Palette.BG)
@@ -726,23 +463,49 @@ class MainActivity : Activity() {
                     @Suppress("DEPRECATION")
                     insetBottom = insets.systemWindowInsetBottom
                 }
-                content.setPadding(
+                rootLayout.setPadding(
                     dp(20),
-                    maxOf(insetTop, dp(24)) + dp(24),
+                    maxOf(insetTop, dp(24)) + dp(16),
                     dp(20),
-                    maxOf(insetBottom, dp(24)) + dp(16)
+                    maxOf(insetBottom, dp(24)) + dp(20)
                 )
                 insets
             }
-            addView(content)
+            addView(rootLayout)
         }
 
         setContentView(scroll)
+    }
 
-        // Single restrained entrance on launch: fade + 8dp rise, 45ms stagger, no bounce.
+    private fun renderTab(animate: Boolean) {
+        val btOk = btAllowed(this)
+        val showAll = Prefs.showAllDevices(this)
+        val devices = loadDevices(this, includeAll = showAll)
+        val connectedDevices = devices.filter { it.connected }
+        val offlineDevices = devices.filter { !it.connected }
+
+        headerCountText.text = when {
+            !btOk && connectedDevices.isEmpty() -> "Nearby devices permission needed"
+            connectedDevices.isEmpty() -> "No earphones connected"
+            connectedDevices.size == 1 -> "${connectedDevices[0].displayName} · Connected"
+            else -> "${connectedDevices.size} devices connected"
+        }
+
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val animItems = mutableListOf<View>()
+
+        when (currentTab) {
+            AppTab.DEVICES -> buildDevicesTab(page, animItems, btOk, connectedDevices, offlineDevices)
+            AppTab.POPUP -> buildPopupTab(page, animItems, connectedDevices.firstOrNull())
+            AppTab.AUDIO -> buildAudioTab(page, animItems, connectedDevices.firstOrNull())
+        }
+
+        tabContainer.removeAllViews()
+        tabContainer.addView(page)
+
         if (animate && !Motion.reduced(this)) {
             hasAnimatedOnce = true
-            animatedItems.take(6).forEachIndexed { idx, v ->
+            animItems.take(6).forEachIndexed { idx, v ->
                 v.alpha = 0f
                 v.translationY = dpf(8f)
                 v.animate()
@@ -757,192 +520,705 @@ class MainActivity : Activity() {
             hasAnimatedOnce = true
         }
     }
-}
 
-/**
- * Overlay connection card shown on ACL_CONNECTED.
- * Motion adapted from open-ui references 1412971450 (bottom toast slide + fade, clean hit area)
- * and 1948942812 (progress-backed dwell + smooth dismiss, reduced-motion check),
- * using unslop's single ease-out curve without bounce.
- */
-class ConnectReceiver : BroadcastReceiver() {
-    companion object {
-        private val main = Handler(Looper.getMainLooper())
-        private var activeView: WeakReference<View>? = null
-        private var activeWindowManager: WeakReference<WindowManager>? = null
-        private var activeDismissRunnable: Runnable? = null
-        private var activeFinish: (() -> Unit)? = null
-
-        private fun removeNow(wm: WindowManager?, view: View?) {
-            if (wm != null && view != null) {
-                runCatching { wm.removeViewImmediate(view) }
+    private fun buildDevicesTab(
+        page: LinearLayout,
+        animItems: MutableList<View>,
+        btOk: Boolean,
+        connected: List<DeviceSnapshot>,
+        offline: List<DeviceSnapshot>
+    ) {
+        if (connected.isEmpty()) {
+            val empty = buildEmptyCard(
+                if (!btOk) "Nearby devices access required" else "No earphones connected",
+                if (!btOk) "Allow Nearby devices permission to read battery levels and paired status"
+                else "Turn on Aviz 180 or OnePlus Z2, or enable all Bluetooth audio in the Audio tab"
+            )
+            page.addView(empty)
+            animItems += empty
+        } else {
+            connected.forEachIndexed { idx, d ->
+                val card = buildHeroDeviceCard(d)
+                page.addView(
+                    card,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { if (idx > 0) topMargin = dp(12) }
+                )
+                animItems += card
             }
-            if (activeView?.get() === view) {
-                activeView = null
-                activeWindowManager = null
-                activeDismissRunnable?.let { main.removeCallbacks(it) }
-                activeDismissRunnable = null
-                activeFinish?.invoke()
-                activeFinish = null
+        }
+
+        // Permission setup card when either permission is missing
+        val overlayOk = Settings.canDrawOverlays(this)
+        if (!btOk || !overlayOk) {
+            val setup = sectionCard("Setup").apply {
+                if (!btOk) {
+                    addView(helperCopy("Allow Nearby devices to detect connected earbuds and read battery", topDp = 6, botDp = 12))
+                    addView(actionButton(this@MainActivity, "Allow Nearby devices", primary = true) {
+                        requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
+                    })
+                }
+                if (!overlayOk) {
+                    addView(helperCopy("Allow Display over other apps so connection popups appear automatically", topDp = if (!btOk) 16 else 6, botDp = 12))
+                    addView(actionButton(this@MainActivity, "Allow connection popup", primary = btOk) {
+                        openOverlaySettings()
+                    })
+                }
+            }
+            page.addView(setup, marginTop(20))
+            animItems += setup
+        }
+
+        // Paired / offline devices with last-known battery
+        if (offline.isNotEmpty()) {
+            val label = sectionLabel("Paired")
+            page.addView(label, marginTop(24))
+            animItems += label
+
+            offline.forEachIndexed { idx, d ->
+                val row = buildOfflineDeviceCard(d)
+                page.addView(row, marginTop(if (idx == 0) 8 else 8))
+                animItems += row
+            }
+        }
+
+        // Recent connection events
+        val events = Prefs.recentEvents(this)
+        if (events.isNotEmpty()) {
+            val label = sectionLabel("Recent activity")
+            page.addView(label, marginTop(24))
+            animItems += label
+
+            val logCard = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                background = roundedBg(this@MainActivity, Palette.CARD, 16f, Palette.HAIRLINE, 1f)
+
+                events.take(5).forEachIndexed { idx, ev ->
+                    if (idx > 0) {
+                        addView(View(this@MainActivity).apply { setBackgroundColor(Palette.HAIRLINE) },
+                            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                                topMargin = dp(10); bottomMargin = dp(10)
+                            })
+                    }
+                    val line = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(
+                            StatusDotView(this@MainActivity, if (ev.event == "Connected") Palette.POSITIVE else Palette.TEXT_MUTED),
+                            LinearLayout.LayoutParams(dp(6), dp(6)).apply { rightMargin = dp(10) }
+                        )
+                        val textCol = LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(TextView(this@MainActivity).apply {
+                                text = "${ev.name} · ${ev.event}"
+                                textSize = 13f
+                                typeface = mediumTypeface()
+                                setTextColor(Palette.TEXT_PRIMARY)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                                includeFontPadding = false
+                            })
+                            addView(TextView(this@MainActivity).apply {
+                                text = if (ev.battery in 0..100) "${ev.battery}% battery" else "Battery not reported"
+                                textSize = 12f
+                                typeface = regularTypeface()
+                                fontFeatureSettings = "tnum"
+                                setTextColor(Palette.TEXT_MUTED)
+                                setPadding(0, dp(2), 0, 0)
+                                includeFontPadding = false
+                            })
+                        }
+                        addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                        addView(TextView(this@MainActivity).apply {
+                            text = formatRelativeTime(ev.timestampMs)
+                            textSize = 11f
+                            typeface = regularTypeface()
+                            fontFeatureSettings = "tnum"
+                            setTextColor(Palette.TEXT_MUTED)
+                            includeFontPadding = false
+                        })
+                    }
+                    addView(line)
+                }
+            }
+            page.addView(logCard, marginTop(8))
+            animItems += logCard
+        }
+
+        // Quiet footer
+        val footer = TextView(this).apply {
+            text = "Aviz Buds 1.2 · com.avizbuds"
+            textSize = 12f
+            typeface = regularTypeface()
+            setTextColor(Palette.TEXT_MUTED)
+            includeFontPadding = false
+        }
+        page.addView(footer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(24); leftMargin = dp(4)
+        })
+        animItems += footer
+    }
+
+    private fun buildHeroDeviceCard(d: DeviceSnapshot): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            background = roundedBg(this@MainActivity, Palette.CARD, 20f, Palette.HAIRLINE_STRONG, 1f)
+
+            // Top row: glyph + name/chips + animated circular battery ring
+            val top = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+
+                val glyphBox = FrameLayout(this@MainActivity).apply {
+                    background = roundedBg(this@MainActivity, Palette.RAISED, 12f, Palette.HAIRLINE, 1f)
+                    addView(
+                        DeviceGlyphView(this@MainActivity, d.kind.toGlyph(), Palette.TEXT_PRIMARY),
+                        FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+                    )
+                }
+                addView(glyphBox, LinearLayout.LayoutParams(dp(46), dp(46)))
+
+                val info = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), 0, dp(12), 0)
+                    addView(TextView(this@MainActivity).apply {
+                        text = d.displayName
+                        textSize = 17f
+                        typeface = mediumTypeface()
+                        setTextColor(Palette.TEXT_PRIMARY)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        includeFontPadding = false
+                    })
+                    val chips = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(6), 0, 0)
+                        addView(statusChip(this@MainActivity, d.connectionType, accent = d.isActiveOutput))
+                        if (d.isActiveOutput) {
+                            addView(
+                                statusChip(this@MainActivity, "Active output", accent = false),
+                                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                    leftMargin = dp(6)
+                                }
+                            )
+                        }
+                    }
+                    addView(chips)
+                }
+                addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+                addView(
+                    BatteryRingView(this@MainActivity, d.battery, strokeDp = 4.5f, labelSizeSp = 15f, showCenterText = true, animateOnAttach = true),
+                    LinearLayout.LayoutParams(dp(58), dp(58))
+                )
+            }
+            addView(top)
+
+            // Hairline divider
+            addView(View(this@MainActivity).apply { setBackgroundColor(Palette.HAIRLINE) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                    topMargin = dp(16); bottomMargin = dp(14)
+                })
+
+            // Battery detail rows
+            d.rows().forEachIndexed { idx, row ->
+                val line = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (idx > 0) setPadding(0, dp(10), 0, 0)
+
+                    addView(TextView(this@MainActivity).apply {
+                        text = row.label
+                        textSize = 13f
+                        typeface = regularTypeface()
+                        setTextColor(Palette.TEXT_SECONDARY)
+                        includeFontPadding = false
+                    }, LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.WRAP_CONTENT))
+
+                    addView(
+                        batteryMeter(this@MainActivity, row.level, heightDp = 5),
+                        LinearLayout.LayoutParams(0, dp(5), 1f).apply { leftMargin = dp(12); rightMargin = dp(12) }
+                    )
+
+                    addView(TextView(this@MainActivity).apply {
+                        text = formatPercent(row.level)
+                        textSize = 13f
+                        typeface = mediumTypeface()
+                        fontFeatureSettings = "tnum"
+                        gravity = Gravity.END
+                        setTextColor(if (row.level in 0..100) Palette.TEXT_PRIMARY else Palette.TEXT_MUTED)
+                        includeFontPadding = false
+                    }, LinearLayout.LayoutParams(dp(84), LinearLayout.LayoutParams.WRAP_CONTENT))
+                }
+                addView(line)
+            }
+
+            // Inline media volume slider for quick control
+            val volumeBlock = buildVolumeControl()
+            addView(volumeBlock, marginTop(16))
+
+            // Quick launch into Earphones_1.0 (Neckband EQ) when installed for OnePlus Z2
+            if (d.kind == DeviceKind.NECKBAND && isNeckbandEqInstalled(this@MainActivity)) {
+                addView(
+                    actionButton(this@MainActivity, "Open Neckband EQ", primary = false, activeAccent = true, icon = GlyphKind.EXTERNAL) {
+                        launchNeckbandEq()
+                    },
+                    marginTop(14)
+                )
             }
         }
     }
 
-    override fun onReceive(c: Context, i: Intent) {
-        if (i.action != BluetoothDevice.ACTION_ACL_CONNECTED) return
-        @Suppress("DEPRECATION")
-        val d = i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
-        if (!allowed(c) || !isMine(d) || !Settings.canDrawOverlays(c)) return
+    private fun buildOfflineDeviceCard(d: DeviceSnapshot): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = roundedBg(this@MainActivity, Palette.CARD, 16f, Palette.HAIRLINE, 1f)
 
-        val pending = goAsync()
-        val appContext = c.applicationContext
-
-        // Wait briefly for the earbuds to report their initial battery level.
-        main.postDelayed({
-            val wm = appContext.getSystemService(WindowManager::class.java)
-            if (wm == null) {
-                runCatching { pending.finish() }
-                return@postDelayed
-            }
-
-            // Replace any prior popup cleanly so rapid reconnects never stack overlays or leak PendingResult.
-            removeNow(activeWindowManager?.get(), activeView?.get())
-
-            val card = buildDeviceCard(appContext, d, compact = true).apply {
-                // Clip children so the bottom dwell bar aligns cleanly with the card's rounded bottom edge.
-                clipChildren = true
-                clipToOutline = true
-            }
-
-            // Quiet 2dp dwell progress strip (transform scaleX only, zero layout animation).
-            val progressTrack = android.widget.FrameLayout(appContext).apply {
-                background = roundedBg(appContext, Palette.TRACK, 1f)
-            }
-            val progressFill = View(appContext).apply {
-                background = roundedBg(appContext, Palette.ACCENT, 1f)
-                pivotX = 0f
-                scaleX = 1f
-            }
-            progressTrack.addView(
-                progressFill,
-                android.widget.FrameLayout.LayoutParams(
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT
-                )
+        val glyphBox = FrameLayout(this@MainActivity).apply {
+            background = roundedBg(this@MainActivity, Palette.RAISED, 10f, Palette.HAIRLINE, 1f)
+            addView(
+                DeviceGlyphView(this@MainActivity, d.kind.toGlyph(), Palette.TEXT_MUTED),
+                FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER)
             )
-            card.addView(
-                progressTrack,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    appContext.dp(2)
-                ).apply { topMargin = appContext.dp(14) }
-            )
+        }
+        addView(glyphBox, LinearLayout.LayoutParams(dp(38), dp(38)))
 
-            // Padded container prevents clipping the 12dp slide motion and elevation shadow at the window edge.
-            val wrapper = android.widget.FrameLayout(appContext).apply {
-                clipChildren = false
-                clipToPadding = false
-                setPadding(appContext.dp(12), appContext.dp(8), appContext.dp(12), appContext.dp(16))
-                addView(
-                    card,
-                    android.widget.FrameLayout.LayoutParams(
-                        android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                        android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
-                    )
-                )
-            }
+        val col = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(12), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = d.displayName
+                textSize = 14f
+                typeface = mediumTypeface()
+                setTextColor(Palette.TEXT_PRIMARY)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                includeFontPadding = false
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Offline · ${formatRelativeTime(d.lastSeenMs)}"
+                textSize = 12f
+                typeface = regularTypeface()
+                fontFeatureSettings = "tnum"
+                setTextColor(Palette.TEXT_MUTED)
+                setPadding(0, dp(2), 0, 0)
+                includeFontPadding = false
+            })
+        }
+        addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-            val screenWidth = appContext.resources.displayMetrics.widthPixels
-            val cardWidth = (screenWidth - appContext.dp(32)).coerceAtLeast(appContext.dp(240))
-            val targetWrapperWidth = minOf(cardWidth, appContext.dp(420)) + appContext.dp(24)
-            val lp = WindowManager.LayoutParams(
-                minOf(targetWrapperWidth, screenWidth),
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-                PixelFormat.TRANSLUCENT
+        val lastBat = if (d.lastKnownBattery in 0..100) "Last ${d.lastKnownBattery}%" else "—"
+        addView(TextView(this@MainActivity).apply {
+            text = lastBat
+            textSize = 12f
+            typeface = regularTypeface()
+            fontFeatureSettings = "tnum"
+            setTextColor(Palette.TEXT_MUTED)
+            includeFontPadding = false
+        })
+    }
+
+    private fun buildPopupTab(
+        page: LinearLayout,
+        animItems: MutableList<View>,
+        liveDevice: DeviceSnapshot?
+    ) {
+        val style = Prefs.popupStyle(this)
+        val durationMs = Prefs.popupDurationMs(this)
+        val autoEnabled = Prefs.autoPopup(this)
+        val overlayOk = Settings.canDrawOverlays(this)
+        val previewDevice = liveDevice ?: samplePreviewDevice(previewKind)
+
+        // Inline interactive preview stage
+        val stage = FrameLayout(this).apply {
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedBg(this@MainActivity, Color.parseColor("#07090F"), 20f, Palette.HAIRLINE, 1f)
+            minimumHeight = dp(176)
+        }
+        val stageHint = TextView(this).apply {
+            text = "Preview · ${style.label}"
+            textSize = 11f
+            typeface = regularTypeface()
+            setTextColor(Palette.TEXT_MUTED)
+            includeFontPadding = false
+        }
+        stage.addView(
+            stageHint,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                (if (style == PopupStyle.TOP_BANNER) Gravity.BOTTOM else Gravity.TOP) or Gravity.CENTER_HORIZONTAL)
+        )
+
+        val previewCard = PopupCardFactory.build(
+            this,
+            previewDevice,
+            style,
+            showProgressTrack = true,
+            animateRing = true
+        ).card
+        stage.addView(
+            previewCard,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                (if (style == PopupStyle.TOP_BANNER) Gravity.TOP else Gravity.BOTTOM) or Gravity.CENTER_HORIZONTAL
             ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                y = appContext.dp(12)
+                if (style == PopupStyle.TOP_BANNER) topMargin = dp(4) else bottomMargin = dp(4)
             }
+        )
+        page.addView(stage)
+        animItems += stage
 
-            val reduced = Motion.reduced(appContext)
-            if (!reduced) {
-                card.alpha = 0f
-                card.translationY = appContext.dpf(12f)
+        // Preview live overlay button + sample device toggle
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(
+                actionButton(
+                    this@MainActivity,
+                    if (overlayOk) "Test live popup" else "Allow popup overlay",
+                    primary = true
+                ) {
+                    if (overlayOk) {
+                        PopupOverlayManager.show(this@MainActivity, previewDevice, style, durationMs)
+                    } else {
+                        openOverlaySettings()
+                    }
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            if (liveDevice == null) {
+                addView(
+                    actionButton(
+                        this@MainActivity,
+                        if (previewKind == DeviceKind.BUDS) "Try Z2" else "Try Aviz",
+                        primary = false
+                    ) {
+                        previewKind = if (previewKind == DeviceKind.BUDS) DeviceKind.NECKBAND else DeviceKind.BUDS
+                        renderTab(animate = false)
+                    },
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        leftMargin = dp(10)
+                    }
+                )
             }
+        }
+        page.addView(btnRow, marginTop(14))
+        animItems += btnRow
 
-            var finished = false
-            val finishPending = {
-                if (!finished) {
-                    finished = true
-                    runCatching { pending.finish() }
-                }
+        // Popup style picker
+        val styleLabel = sectionLabel("Style")
+        page.addView(styleLabel, marginTop(22))
+        animItems += styleLabel
+
+        val stylePicker = SegmentedPicker(
+            this,
+            PopupStyle.values().map { it.label },
+            style.ordinal
+        ) { idx ->
+            Prefs.setPopupStyle(this, PopupStyle.values()[idx])
+            renderTab(animate = false)
+        }
+        page.addView(stylePicker, marginTop(8))
+        animItems += stylePicker
+
+        // Popup duration picker
+        val durations = listOf(3000L to "3s", 4500L to "4.5s", 6000L to "6s")
+        val durIdx = durations.indexOfFirst { it.first == durationMs }.takeIf { it >= 0 } ?: 1
+        val durLabel = sectionLabel("Auto-dismiss delay")
+        page.addView(durLabel, marginTop(20))
+        animItems += durLabel
+
+        val durPicker = SegmentedPicker(this, durations.map { it.second }, durIdx) { idx ->
+            Prefs.setPopupDurationMs(this, durations[idx].first)
+        }
+        page.addView(durPicker, marginTop(8))
+        animItems += durPicker
+
+        // Behavior toggles card
+        val behaviorCard = sectionCard("Behavior").apply {
+            addView(
+                toggleRow(
+                    this@MainActivity,
+                    "Auto popup on connect",
+                    "Show the battery overlay when earphones connect",
+                    autoEnabled
+                ) { Prefs.setAutoPopup(this@MainActivity, it) },
+                marginTop(6)
+            )
+            addView(helperCopy("Swipe away (or tap) any live popup to dismiss early. Motion respects system reduced-motion settings.", topDp = 8, botDp = 0))
+        }
+        page.addView(behaviorCard, marginTop(20))
+        animItems += behaviorCard
+    }
+
+    private fun buildAudioTab(
+        page: LinearLayout,
+        animItems: MutableList<View>,
+        liveDevice: DeviceSnapshot?
+    ) {
+        // Quick volume card
+        val volumeCard = sectionCard("Output & volume").apply {
+            addView(helperCopy(
+                if (liveDevice != null) "Routing to ${liveDevice.displayName} (${liveDevice.connectionType})"
+                else "No active Bluetooth audio output detected",
+                topDp = 4, botDp = 12
+            ))
+            addView(buildVolumeControl())
+        }
+        page.addView(volumeCard)
+        animItems += volumeCard
+
+        // Stereo L/R & 80 Hz Phase Check adapted from Earphones_1.0
+        val phaseCard = sectionCard("Stereo L/R & phase check").apply {
+            addView(helperCopy("Verify driver polarity on modded neckbands or earbuds (3s gentle tone)", topDp = 4, botDp = 12))
+
+            val row1 = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(phaseButton(PhaseMode.LEFT, "Left · 440 Hz"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(phaseButton(PhaseMode.RIGHT, "Right · 440 Hz"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
             }
+            addView(row1)
 
-            val added = runCatching { wm.addView(wrapper, lp) }.isSuccess
-            if (!added) {
-                finishPending()
-                return@postDelayed
+            val row2 = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(phaseButton(PhaseMode.IN_PHASE, "In-Phase · 80 Hz"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(phaseButton(PhaseMode.OUT_OF_PHASE, "Out-of-Phase"), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(10) })
             }
+            addView(row2, marginTop(10))
 
-            activeView = WeakReference(wrapper)
-            activeWindowManager = WeakReference(wm)
-            activeFinish = finishPending
+            addView(helperCopy("If Out-of-Phase sounds louder or bassier than In-Phase, swap the + and − leads on the right driver", topDp = 12, botDp = 0))
+        }
+        page.addView(phaseCard, marginTop(16))
+        animItems += phaseCard
 
-            var dismissing = false
-            fun dismiss() {
-                if (dismissing) return
-                dismissing = true
-                activeDismissRunnable?.let { main.removeCallbacks(it) }
-                activeDismissRunnable = null
-                if (reduced) {
-                    removeNow(wm, wrapper)
-                    finishPending()
-                } else {
-                    AnimatorSet().apply {
-                        playTogether(
-                            ObjectAnimator.ofFloat(card, View.ALPHA, card.alpha, 0f),
-                            ObjectAnimator.ofFloat(card, View.TRANSLATION_Y, card.translationY, appContext.dpf(10f))
-                        )
-                        duration = Motion.POPUP_EXIT_MS
-                        interpolator = Motion.EASE_OUT
-                        addListener(object : AnimatorListenerAdapter() {
-                            override fun onAnimationEnd(animation: Animator) {
-                                removeNow(wm, wrapper)
-                                finishPending()
-                            }
-                        })
-                        start()
+        // Discovery & Earphones_1.0 companion card
+        val eqInstalled = isNeckbandEqInstalled(this)
+        val settingsCard = sectionCard("Devices & companion").apply {
+            addView(
+                toggleRow(
+                    this@MainActivity,
+                    "Show all Bluetooth audio",
+                    "Include other paired headphones and speakers alongside Aviz 180 and OnePlus Z2",
+                    Prefs.showAllDevices(this@MainActivity)
+                ) {
+                    Prefs.setShowAllDevices(this@MainActivity, it)
+                    renderTab(animate = false)
+                },
+                marginTop(6)
+            )
+            if (eqInstalled) {
+                addView(View(this@MainActivity).apply { setBackgroundColor(Palette.HAIRLINE) },
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1).apply {
+                        topMargin = dp(12); bottomMargin = dp(12)
+                    })
+                addView(actionButton(this@MainActivity, "Open Neckband EQ (Earphones 1.0)", primary = false, activeAccent = true, icon = GlyphKind.EXTERNAL) {
+                    launchNeckbandEq()
+                })
+            } else {
+                addView(helperCopy("Separate package from Earphones_1.0 (Neckband EQ) so both apps stay installed side by side", topDp = 10, botDp = 0))
+            }
+        }
+        page.addView(settingsCard, marginTop(16))
+        animItems += settingsCard
+    }
+
+    private fun phaseButton(mode: PhaseMode, label: String): LinearLayout {
+        val active = activePhaseMode == mode
+        return actionButton(
+            this,
+            if (active) "Stop" else label,
+            primary = false,
+            activeAccent = active,
+            icon = if (active) GlyphKind.STOP else GlyphKind.WAVE
+        ) {
+            phasePlayer.toggle(mode)
+        }
+    }
+
+    private fun syncVolumeUi() {
+        val am = getSystemService(AudioManager::class.java) ?: return
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        activeVolumeSeek?.get()?.let { sb ->
+            if (sb.progress != curVol) sb.progress = curVol
+        }
+        activeVolumePct?.get()?.text = "${(curVol * 100) / maxVol}%"
+    }
+
+    private fun buildVolumeControl(): LinearLayout {
+        val am = getSystemService(AudioManager::class.java)
+        val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+        val curVol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+        val pctLabel = TextView(this).apply {
+            text = "${(curVol * 100) / maxVol}%"
+            textSize = 12f
+            typeface = mediumTypeface()
+            fontFeatureSettings = "tnum"
+            setTextColor(Palette.TEXT_PRIMARY)
+            includeFontPadding = false
+        }
+
+        val seek = SeekBar(this).apply {
+            max = maxVol
+            progress = curVol
+            progressTintList = android.content.res.ColorStateList.valueOf(Palette.ACCENT)
+            thumbTintList = android.content.res.ColorStateList.valueOf(Palette.TEXT_PRIMARY)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Palette.TRACK)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, value: Int, fromUser: Boolean) {
+                    pctLabel.text = "${(value * 100) / maxVol}%"
+                    if (fromUser) {
+                        am?.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0)
                     }
                 }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        activeVolumeSeek = WeakReference(seek)
+        activeVolumePct = WeakReference(pctLabel)
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val topRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    DeviceGlyphView(this@MainActivity, GlyphKind.VOLUME, Palette.TEXT_MUTED),
+                    LinearLayout.LayoutParams(dp(16), dp(16)).apply { rightMargin = dp(8) }
+                )
+                addView(TextView(this@MainActivity).apply {
+                    text = "Media volume"
+                    textSize = 12f
+                    typeface = regularTypeface()
+                    setTextColor(Palette.TEXT_SECONDARY)
+                    includeFontPadding = false
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                addView(pctLabel)
             }
+            addView(topRow)
+            addView(seek, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            })
+        }
+    }
 
-            // Tap card to dismiss immediately.
-            card.setOnClickListener { dismiss() }
+    private fun buildEmptyCard(heading: String, detail: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(22), dp(20), dp(22))
+        background = roundedBg(this@MainActivity, Palette.CARD, 20f, Palette.HAIRLINE, 1f)
 
-            if (!reduced) {
-                AnimatorSet().apply {
-                    playTogether(
-                        ObjectAnimator.ofFloat(card, View.ALPHA, 0f, 1f),
-                        ObjectAnimator.ofFloat(card, View.TRANSLATION_Y, appContext.dpf(12f), 0f)
-                    )
-                    duration = Motion.POPUP_ENTER_MS
-                    interpolator = Motion.EASE_OUT
-                    start()
-                }
-                ObjectAnimator.ofFloat(progressFill, View.SCALE_X, 1f, 0f).apply {
-                    duration = Motion.POPUP_DWELL_MS
-                    startDelay = Motion.POPUP_ENTER_MS
-                    interpolator = LinearInterpolator()
-                    start()
-                }
+        val glyphBox = FrameLayout(this@MainActivity).apply {
+            background = roundedBg(this@MainActivity, Palette.RAISED, 12f, Palette.HAIRLINE, 1f)
+            addView(
+                DeviceGlyphView(this@MainActivity, GlyphKind.BLUETOOTH, Palette.TEXT_MUTED),
+                FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            )
+        }
+        addView(glyphBox, LinearLayout.LayoutParams(dp(42), dp(42)))
+        addView(TextView(this@MainActivity).apply {
+            text = heading
+            textSize = 16f
+            typeface = mediumTypeface()
+            setTextColor(Palette.TEXT_PRIMARY)
+            setPadding(0, dp(16), 0, 0)
+            includeFontPadding = false
+        })
+        addView(helperCopy(detail, topDp = 6, botDp = 0))
+    }
+
+    private fun sectionCard(title: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(16), dp(18), dp(16))
+        background = roundedBg(this@MainActivity, Palette.CARD, 16f, Palette.HAIRLINE, 1f)
+        addView(TextView(this@MainActivity).apply {
+            text = title
+            textSize = 13f
+            typeface = mediumTypeface()
+            setTextColor(Palette.TEXT_SECONDARY)
+            includeFontPadding = false
+        })
+    }
+
+    private fun sectionLabel(title: String): TextView = TextView(this).apply {
+        text = title
+        textSize = 13f
+        typeface = mediumTypeface()
+        setTextColor(Palette.TEXT_SECONDARY)
+        setPadding(dp(4), 0, 0, 0)
+        includeFontPadding = false
+    }
+
+    private fun helperCopy(copy: String, topDp: Int, botDp: Int): TextView = TextView(this).apply {
+        text = copy
+        textSize = 13f
+        typeface = regularTypeface()
+        setTextColor(Palette.TEXT_MUTED)
+        setLineSpacing(dpf(3f), 1f)
+        setPadding(0, dp(topDp), 0, dp(botDp))
+        includeFontPadding = false
+    }
+
+    private fun marginTop(dpVal: Int) = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT
+    ).apply { topMargin = dp(dpVal) }
+
+    private fun openOverlaySettings() {
+        startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+    }
+
+    private fun launchNeckbandEq() {
+        val intent = packageManager.getLaunchIntentForPackage(NECKBAND_EQ_PACKAGE) ?: return
+        startActivity(intent)
+    }
+}
+
+class ConnectReceiver : BroadcastReceiver() {
+    override fun onReceive(c: Context, i: Intent) {
+        @Suppress("DEPRECATION")
+        val d = i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+        if (!btAllowed(c)) return
+
+        val rawName = runCatching { d.name }.getOrNull().orEmpty()
+        val match = Prefs.showAllDevices(c) || isMineName(rawName)
+        if (!match) return
+
+        val disp = displayNameFor(rawName)
+        val addr = runCatching { d.address }.getOrNull().orEmpty()
+
+        when (i.action) {
+            BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                val hist = Prefs.historyFor(c, addr)
+                Prefs.recordEvent(c, disp, "Disconnected", hist?.lastBattery ?: -1)
+                return
             }
-
-            val autoDismiss = Runnable { dismiss() }
-            activeDismissRunnable = autoDismiss
-            main.postDelayed(autoDismiss, Motion.POPUP_ENTER_MS + Motion.POPUP_DWELL_MS)
-        }, Motion.POPUP_DELAY_MS)
+            BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                val pending = goAsync()
+                val appContext = c.applicationContext
+                // Wait briefly for the earbuds to report their initial battery level.
+                Handler(Looper.getMainLooper()).postDelayed({
+                    val snap = snapshotForDevice(appContext, d)
+                    Prefs.recordEvent(appContext, snap.displayName, "Connected", snap.battery)
+                    if (!Prefs.autoPopup(appContext) || !Settings.canDrawOverlays(appContext)) {
+                        runCatching { pending.finish() }
+                        return@postDelayed
+                    }
+                    PopupOverlayManager.show(
+                        appContext,
+                        snap,
+                        Prefs.popupStyle(appContext),
+                        Prefs.popupDurationMs(appContext)
+                    ) {
+                        runCatching { pending.finish() }
+                    }
+                }, 1800L)
+            }
+        }
     }
 }

@@ -15,6 +15,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.9' }
       - run: gradle :app:assembleDebug
-      - run: gh release create "v1.0.${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Aviz Buds 1.0.${{ github.run_number }}" --generate-notes
+      - run: gh release create "v1.2.${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --title "Aviz Buds 1.2.${{ github.run_number }}" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

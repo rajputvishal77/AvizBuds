@@ -2,15 +2,29 @@
   <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
   <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
-  <application android:label="Aviz Buds" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-    <activity android:name=".MainActivity" android:exported="true">
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+
+  <queries>
+    <!-- Companion Earphones_1.0 (Neckband EQ) package for optional 1-tap launch -->
+    <package android:name="com.aistudio.neckbandeq.vxkqzm"/>
+  </queries>
+
+  <application
+      android:label="Aviz Buds"
+      android:icon="@mipmap/ic_launcher"
+      android:roundIcon="@mipmap/ic_launcher_round"
+      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
     <receiver android:name=".ConnectReceiver" android:exported="true">
-      <intent-filter><action android:name="android.bluetooth.device.action.ACL_CONNECTED"/></intent-filter>
+      <intent-filter>
+        <action android:name="android.bluetooth.device.action.ACL_CONNECTED"/>
+        <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED"/>
+      </intent-filter>
     </receiver>
   </application>
 </manifest>
